@@ -1,0 +1,30 @@
+databases:
+  - name: incidentiq-db
+    plan: free
+    databaseName: incidentiq
+    user: incidentiq
+
+services:
+  - type: web
+    name: incidentiq
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: incidentiq-db
+          property: connectionString
+      - key: ENVIRONMENT
+        value: production
+      - key: AUTO_SEED_ON_STARTUP
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: MISTRAL_MODEL
+        value: mistral-small-latest

@@ -1,0 +1,484 @@
+import json
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core import database  # noqa: E402
+from app.db import models  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_health_and_incident_crud_and_sse_workflow(monkeypatch, tmp_path):
+    # Use an isolated temporary SQLite database for deterministic testing
+    db_file = tmp_path / "test_incidentiq.db"
+    test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    test_session_maker = database.async_sessionmaker(
+        bind=test_engine,
+        class_=database.AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def override_get_async_session():
+        async with test_session_maker() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(database, "AsyncSessionLocal", test_session_maker)
+    monkeypatch.setattr(database, "get_async_session", override_get_async_session)
+
+    await database.init_db()
+
+    # Seed one runbook so triage finds it
+    async with test_session_maker() as session:
+        session.add(
+            models.Runbook(
+                title="PostgreSQL Pool Exhaustion Runbook",
+                category="RUNBOOK",
+                service_name="payment-service",
+                content="Check active_db_connections, ERROR logs, and recent deployments.",
+                doc_metadata={"tags": ["postgres", "pool"]},
+            )
+        )
+        await session.commit()
+
+    # Mock LLM calls deterministically across hypothesis, investigator, and synthesizer
+    call_counter = {"n": 0}
+
+    async def fake_generate_content_with_retry(client, **kwargs):
+        call_counter["n"] += 1
+        schema = kwargs["config"].response_schema
+        schema_name = getattr(schema, "__name__", "")
+
+        if schema_name == "HypothesisListSchema":
+            payload = {
+                "hypotheses": [
+                    {
+                        "statement": "Recent deployment introduced a DB connection leak inside checkout.",
+                        "initial_confidence": 0.75,
+                        "reasoning": "Matches ERR_PG_POOL_EXHAUSTED symptoms.",
+                    },
+                    {
+                        "statement": "Sudden traffic surge saturated the HikariCP pool.",
+                        "initial_confidence": 0.45,
+                        "reasoning": "Possible load spike on checkout.",
+                    },
+                ]
+            }
+        elif schema_name == "ToolSelectionSchema":
+            tool_sequence = ["inspect_logs", "inspect_metrics", "inspect_deployments"]
+            idx = (call_counter["n"] - 2) % len(tool_sequence)
+            chosen_tool = tool_sequence[idx]
+            payload = {
+                "tool_name": chosen_tool,
+                "service_name": "payment-service",
+                "metric_name": "active_db_connections" if chosen_tool == "inspect_metrics" else None,
+                "log_level": "ERROR" if chosen_tool == "inspect_logs" else None,
+                "log_keyword": None,
+                "target_hypothesis_id": "invalid-or-placeholder-id",
+                "investigative_intent": f"Verify hypothesis using {chosen_tool}",
+            }
+        else:
+            payload = {
+                "root_cause_summary": "Bad transaction refactor in v2.4.1 held DB connections open during HTTP calls.",
+                "evaluated_hypotheses": [],
+                "detailed_postmortem_markdown": "# Post-Mortem\n\n## Root Cause\nDB pool exhausted.",
+            }
+        return SimpleNamespace(text=json.dumps(payload))
+
+    monkeypatch.setattr("app.graph.nodes.hypothesis.generate_content_with_retry", fake_generate_content_with_retry)
+    monkeypatch.setattr("app.graph.nodes.investigator.generate_content_with_retry", fake_generate_content_with_retry)
+    monkeypatch.setattr("app.graph.nodes.synthesizer.generate_content_with_retry", fake_generate_content_with_retry)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Health check
+        health_res = await client.get("/health")
+        assert health_res.status_code == 200
+        assert health_res.json() == {"status": "ok"}
+
+        # 2. Validation error check (422)
+        bad_res = await client.post(
+            "/incidents/",
+            json={"title": "hi", "service_name": "a", "severity": "SEV1", "raw_alert_payload": "short"},
+        )
+        assert bad_res.status_code == 422
+
+        # 3. Create incident
+        create_res = await client.post(
+            "/incidents/",
+            json={
+                "title": "payment-service 504 Gateway Timeout",
+                "service_name": "payment-service",
+                "severity": "SEV1",
+                "raw_alert_payload": "ERR_PG_POOL_EXHAUSTED on /api/v1/checkout",
+            },
+        )
+        assert create_res.status_code == 201
+        incident = create_res.json()
+        incident_id = incident["id"]
+
+        # 4. Get incident by UUID (previously failed with int type error)
+        get_res = await client.get(f"/incidents/{incident_id}")
+        assert get_res.status_code == 200
+        assert get_res.json()["id"] == incident_id
+
+        # 5. Start investigation
+        inv_res = await client.post(f"/incidents/{incident_id}/investigate")
+        assert inv_res.status_code == 200
+        run_id = inv_res.json()["run_id"]
+
+        # 6. Stream SSE events (note: ASGITransport executes background tasks on request completion;
+        # after POST returns, the investigation may already be completed or in progress)
+        events = []
+        async with client.stream("GET", f"/incidents/{run_id}/stream") as sse_res:
+            assert sse_res.status_code == 200
+            async for line in sse_res.aiter_lines():
+                if line.startswith("data:"):
+                    raw_json = line[len("data:"):].strip()
+                    if raw_json:
+                        events.append(json.loads(raw_json))
+
+        event_types = [e["type"] for e in events]
+        assert "started" in event_types
+        assert "completed" in event_types
+
+        completed_event = [e for e in events if e["type"] == "completed"][-1]
+        assert "root_cause_conclusion" in completed_event["payload"]
+        assert "final_postmortem" in completed_event["payload"]
+        assert "Bad transaction refactor" in completed_event["payload"]["root_cause_conclusion"]
+
+        # 7. Verify REST run detail endpoint & list summary metadata
+        run_res = await client.get(f"/incidents/runs/{run_id}")
+        assert run_res.status_code == 200
+        run_data = run_res.json()
+        assert run_data["status"] == "COMPLETED"
+        assert len(run_data["hypotheses"]) == 2
+        assert len(run_data["tool_executions"]) == 3
+        assert sum(len(h["evidence_items"]) for h in run_data["hypotheses"]) == 3
+
+        list_res = await client.get("/incidents/")
+        assert list_res.status_code == 200
+        listed = [i for i in list_res.json() if i["id"] == incident_id][0]
+        assert listed["run_count"] == 1
+        assert listed["latest_run_id"] == run_id
+        assert listed["latest_run_status"] == "COMPLETED"
+
+        detail_res = await client.get(f"/incidents/{incident_id}")
+        assert detail_res.status_code == 200
+        assert len(detail_res.json()["runs"]) == 1
+
+        # 8. Verify DB graph_state persisted as dict (not empty {})
+        async with test_session_maker() as session:
+            db_run = await session.get(models.InvestigationRun, uuid.UUID(run_id))
+            assert db_run is not None
+            assert db_run.status == "COMPLETED"
+            assert db_run.completed_at is not None
+            assert isinstance(db_run.graph_state, dict)
+            assert db_run.graph_state.get("investigation_status") == "COMPLETED"
+
+            db_inc = await session.get(models.Incident, uuid.UUID(incident_id))
+            assert db_inc is not None
+            assert db_inc.status == "RESOLVED"
+
+        # 9. Verify DELETE endpoint & cascade deletion
+        del_res = await client.delete(f"/incidents/{incident_id}")
+        assert del_res.status_code == 204
+        assert (await client.get(f"/incidents/{incident_id}")).status_code == 404
+        assert (await client.get(f"/incidents/runs/{run_id}")).status_code == 404
+        assert (await client.delete(f"/incidents/{incident_id}")).status_code == 404
+
+    await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rag_assistant_with_mistral(monkeypatch, tmp_path):
+    db_file = tmp_path / "test_assistant.db"
+    test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    test_session_maker = database.async_sessionmaker(
+        bind=test_engine,
+        class_=database.AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def override_get_async_session():
+        async with test_session_maker() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(database, "AsyncSessionLocal", test_session_maker)
+    monkeypatch.setattr(database, "get_async_session", override_get_async_session)
+
+    await database.init_db()
+
+    async with test_session_maker() as session:
+        session.add_all([
+            models.Runbook(
+                title="JWT Signing Key Rotation & HTTP 401 Auth Failure Runbook",
+                category="RUNBOOK",
+                service_name="identity-service",
+                content="Publish both old and new JWKS keys during rotation to prevent 401 failures.",
+                doc_metadata={"tags": ["jwt", "401", "jwks"]},
+            ),
+            models.Runbook(
+                title="IncidentIQ Platform Architecture & Workflow Overview",
+                category="ARCHITECTURE",
+                service_name=None,
+                content="IncidentIQ uses FastAPI, LangGraph, Hybrid RAG, and SSE streaming.",
+                doc_metadata={"tags": ["incidentiq", "architecture", "workflow"]},
+            ),
+        ])
+        await session.commit()
+
+    from app.api.v1.endpoints import assistant as assistant_ep
+
+    monkeypatch.setattr(assistant_ep.settings, "MISTRAL_API_KEY", "test-mistral-key")
+    monkeypatch.setattr(assistant_ep.settings, "MISTRAL_MODEL", "mistral-small-latest")
+
+    captured_messages = {}
+
+    async def fake_call_mistral(messages):
+        captured_messages["messages"] = messages
+        return "Publish both old and new keys in JWKS during rotation so downstream services can validate tokens."
+
+    monkeypatch.setattr(assistant_ep, "_call_mistral", fake_call_mistral)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        status_res = await client.get("/assistant/status")
+        assert status_res.status_code == 200
+        assert status_res.json()["mistral_configured"] is True
+        assert status_res.json()["active_provider"] == "mistral"
+
+        ask_res = await client.post(
+            "/assistant/ask",
+            json={"question": "Why are users getting 401 JWT errors after key rotation?"},
+        )
+        assert ask_res.status_code == 200
+        data = ask_res.json()
+        assert data["provider"] == "mistral"
+        assert data["model"] == "mistral-small-latest"
+        assert "JWKS" in data["answer"]
+        assert any("JWT" in s["title"] for s in data["sources"])
+        assert "JWT Signing Key Rotation" in captured_messages["messages"][0]["content"]
+
+        # Unrelated general tech question should return no bogus runbook citations
+        gen_res = await client.post(
+            "/assistant/ask",
+            json={"question": "Explain Python GIL in simple terms"},
+        )
+        assert gen_res.status_code == 200
+        assert gen_res.json()["sources"] == []
+
+    await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runbooks_crud_and_search(monkeypatch, tmp_path):
+    db_file = tmp_path / "test_runbooks.db"
+    test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    test_session_maker = database.async_sessionmaker(
+        bind=test_engine,
+        class_=database.AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def override_get_async_session():
+        async with test_session_maker() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(database, "AsyncSessionLocal", test_session_maker)
+    monkeypatch.setattr(database, "get_async_session", override_get_async_session)
+
+    await database.init_db()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Create a custom runbook
+        create_res = await client.post(
+            "/runbooks/",
+            json={
+                "title": "RabbitMQ Dead Letter Queue Recovery",
+                "category": "RUNBOOK",
+                "service_name": "billing-worker",
+                "content": "Inspect DLQ message count and replay valid events after fixing consumer timeout.",
+                "tags": ["rabbitmq", "dlq", "queue"],
+                "author": "Test User",
+            },
+        )
+        assert create_res.status_code == 201
+        created = create_res.json()
+        rb_id = created["id"]
+        assert created["title"] == "RabbitMQ Dead Letter Queue Recovery"
+
+        # 2. List all runbooks
+        list_res = await client.get("/runbooks/")
+        assert list_res.status_code == 200
+        assert len(list_res.json()) == 1
+
+        # 3. Search via Hybrid RAG query
+        search_res = await client.get("/runbooks/", params={"q": "rabbitmq dead letter"})
+        assert search_res.status_code == 200
+        assert len(search_res.json()) == 1
+        assert search_res.json()[0]["id"] == rb_id
+
+        # 4. Delete runbook
+        del_res = await client.delete(f"/runbooks/{rb_id}")
+        assert del_res.status_code == 204
+        assert (await client.delete(f"/runbooks/{rb_id}")).status_code == 404
+
+    await test_engine.dispose()
+
+
+def test_normalize_database_url():
+    assert (
+        database.normalize_database_url("postgres://u:p@host:5432/db?sslmode=require")
+        == "postgresql+asyncpg://u:p@host:5432/db?ssl=require"
+    )
+    assert (
+        database.normalize_database_url("postgresql://u:p@host:5432/db")
+        == "postgresql+asyncpg://u:p@host:5432/db"
+    )
+    assert (
+        database.normalize_database_url("sqlite+aiosqlite:///./incidentiq.db")
+        == "sqlite+aiosqlite:///./incidentiq.db"
+    )
+
+
+@pytest.mark.asyncio
+async def test_spa_static_serving_mode(monkeypatch):
+    from app import main as main_mod
+
+    dist_dir = BACKEND_DIR.parent / "frontend" / "dist"
+    if not dist_dir.is_dir():
+        pytest.skip("frontend/dist not built")
+
+    monkeypatch.setattr(main_mod, "STATIC_DIR", dist_dir)
+    spa_app = main_mod.create_app()
+
+    transport = ASGITransport(app=spa_app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        assert (await client.get("/health")).json() == {"status": "ok"}
+        root_res = await client.get("/")
+        assert root_res.status_code == 200
+        assert "IncidentIQ" in root_res.text
+
+        # Client-side React Router routes fall back to index.html
+        route_res = await client.get("/runbooks")
+        assert route_res.status_code == 200
+        assert "IncidentIQ" in route_res.text
+
+        inv_route_res = await client.get("/investigate/1234-5678")
+        assert inv_route_res.status_code == 200
+        assert "IncidentIQ" in inv_route_res.text
+
+
+@pytest.mark.asyncio
+async def test_404_and_failed_investigation_handling(monkeypatch, tmp_path):
+    db_file = tmp_path / "test_failed.db"
+    test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    test_session_maker = database.async_sessionmaker(
+        bind=test_engine,
+        class_=database.AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def override_get_async_session():
+        async with test_session_maker() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(database, "AsyncSessionLocal", test_session_maker)
+    monkeypatch.setattr(database, "get_async_session", override_get_async_session)
+
+    await database.init_db()
+
+    async def failing_llm(*args, **kwargs):
+        raise RuntimeError("Simulated LLM outage")
+
+    monkeypatch.setattr("app.graph.nodes.hypothesis.generate_content_with_retry", failing_llm)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        missing_id = str(uuid.uuid4())
+        assert (await client.get(f"/incidents/{missing_id}")).status_code == 404
+        assert (await client.get(f"/incidents/runs/{missing_id}")).status_code == 404
+        assert (await client.get(f"/incidents/{missing_id}/stream")).status_code == 404
+
+        create_res = await client.post(
+            "/incidents/",
+            json={
+                "title": "order-processing OOM crash",
+                "service_name": "order-processing",
+                "severity": "SEV2",
+                "raw_alert_payload": "OOM_HEAP_LIMIT_EXCEEDED exit code 137",
+            },
+        )
+        assert create_res.status_code == 201
+        incident_id = create_res.json()["id"]
+
+        inv_res = await client.post(f"/incidents/{incident_id}/investigate")
+        assert inv_res.status_code == 200
+        run_id = inv_res.json()["run_id"]
+
+        events = []
+        async with client.stream("GET", f"/incidents/{run_id}/stream") as sse_res:
+            assert sse_res.status_code == 200
+            async for line in sse_res.aiter_lines():
+                if line.startswith("data:"):
+                    raw_json = line[len("data:"):].strip()
+                    if raw_json:
+                        events.append(json.loads(raw_json))
+
+        assert any(e["type"] == "failed" and "Simulated LLM outage" in e["payload"]["error"] for e in events)
+
+        async with test_session_maker() as session:
+            db_run = await session.get(models.InvestigationRun, uuid.UUID(run_id))
+            assert db_run is not None
+            assert db_run.status == "FAILED"
+            assert db_run.completed_at is not None
+
+    await test_engine.dispose()
+

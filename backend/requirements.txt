@@ -1,0 +1,28 @@
+# --- FastAPI & Web Server ---
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sse-starlette>=2.1.0
+httpx>=0.27.2
+
+# --- Data Validation & Configuration ---
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.1
+
+# --- Database & Vector Storage ---
+sqlalchemy[asyncio]>=2.0.36
+aiosqlite>=0.20.0
+greenlet>=3.1.1
+asyncpg>=0.30.0
+pgvector>=0.3.6
+alembic>=1.14.0
+
+# --- LLM & Agent Framework (Gemini + LangGraph) ---
+langgraph>=0.2.50
+langchain-core>=0.3.20
+langchain-google-genai>=2.0.6
+google-genai>=0.1.1
+
+# --- Testing & Evaluation ---
+pytest>=8.3.0
+pytest-asyncio>=0.24.0
