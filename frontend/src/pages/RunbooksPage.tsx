@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   clearAdminKey,
   createRunbook,
   deleteRunbook,
-  ensureAdminAccess,
+  hasValidAdminSession,
   listRunbooks,
   RunbookResponse,
 } from '../api';
 import VoiceAssistant from '../components/VoiceAssistant';
+import AdminPasscodeModal from '../components/AdminPasscodeModal';
+import ConfirmModal from '../components/ConfirmModal';
 
 const RunbooksPage: React.FC = () => {
   const [runbooks, setRunbooks] = useState<RunbookResponse[]>([]);
@@ -18,6 +20,29 @@ const RunbooksPage: React.FC = () => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editMode, setEditMode] = useState(false);
+
+  // Masked admin passcode modal state
+  const [showPasscodeModal, setShowPasscodeModal] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'unlock' | { deleteRb: RunbookResponse } | null>(null);
+
+  // Confirm modal & toast state
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger: boolean;
+    onConfirm: () => void;
+  } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast(msg);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  };
 
   // Add / Upload modal state
   const [showModal, setShowModal] = useState(false);
@@ -103,6 +128,7 @@ const RunbooksPage: React.FC = () => {
       setTagsInput('');
       setContent('');
       await loadRunbooks(search, category);
+      showToast('Runbook saved to knowledge base.');
     } catch (err: any) {
       if (err?.response?.status === 403) {
         clearAdminKey();
@@ -114,15 +140,13 @@ const RunbooksPage: React.FC = () => {
     }
   };
 
-  const handleDelete = async (rb: RunbookResponse) => {
-    if (!window.confirm(`Delete runbook "${rb.title}"?`)) return;
+  const performDelete = async (rb: RunbookResponse) => {
     setDeletingId(rb.id);
     setError(null);
     try {
-      const allowed = await ensureAdminAccess();
-      if (!allowed) return;
       await deleteRunbook(rb.id);
       await loadRunbooks(search, category);
+      showToast('Runbook deleted.');
     } catch (err: any) {
       if (err?.response?.status === 403) {
         clearAdminKey();
@@ -134,26 +158,68 @@ const RunbooksPage: React.FC = () => {
     }
   };
 
-  const toggleEditMode = async () => {
-    if (editMode) {
-      setEditMode(false);
-      setShowModal(false);
-      return;
-    }
-    const confirmed = window.confirm(
-      'Notice (Building Phase): Uploading, editing, or deleting runbooks directly changes the AI knowledge base. Please proceed only if you have technical knowledge of these systems. Enable edit mode?'
-    );
-    if (!confirmed) return;
-
+  const proceedDelete = async (rb: RunbookResponse) => {
     setError(null);
     try {
-      const allowed = await ensureAdminAccess();
-      if (allowed) {
-        setEditMode(true);
+      const ok = await hasValidAdminSession();
+      if (!ok) {
+        setPendingAction({ deleteRb: rb });
+        setShowPasscodeModal(true);
+        return;
       }
+      await performDelete(rb);
+    } catch (err: any) {
+      setError(err?.response?.data?.detail || err?.message || 'Unable to verify admin access.');
+    }
+  };
+
+  const handleDelete = (rb: RunbookResponse) => {
+    setConfirmDialog({
+      title: 'Delete Runbook',
+      message: `Delete runbook "${rb.title}" from the AI knowledge base?`,
+      confirmLabel: 'Delete Runbook',
+      danger: true,
+      onConfirm: () => {
+        setConfirmDialog(null);
+        void proceedDelete(rb);
+      },
+    });
+  };
+
+  const proceedUnlock = async () => {
+    setError(null);
+    try {
+      const ok = await hasValidAdminSession();
+      if (!ok) {
+        setPendingAction('unlock');
+        setShowPasscodeModal(true);
+        return;
+      }
+      setEditMode(true);
+      showToast('Edit mode unlocked.');
     } catch (err: any) {
       setError(err?.response?.data?.detail || err?.message || 'Admin verification failed.');
     }
+  };
+
+  const toggleEditMode = () => {
+    if (editMode) {
+      setEditMode(false);
+      setShowModal(false);
+      showToast('Read-Only mode enabled.');
+      return;
+    }
+    setConfirmDialog({
+      title: 'Enable Runbook Edit Mode',
+      message:
+        'Notice (Building Phase): Uploading, editing, or deleting runbooks directly changes the AI knowledge base. Please proceed only if you have technical knowledge of these systems. Enable edit mode?',
+      confirmLabel: 'Enable Edit Mode',
+      danger: false,
+      onConfirm: () => {
+        setConfirmDialog(null);
+        void proceedUnlock();
+      },
+    });
   };
 
   return (
@@ -194,6 +260,27 @@ const RunbooksPage: React.FC = () => {
       </div>
 
       {error && <div className="error-banner">{error}</div>}
+
+      <AdminPasscodeModal
+        open={showPasscodeModal}
+        title="Unlock Runbooks Admin Mode"
+        description="Enter the admin passcode to upload or delete runbooks."
+        onSuccess={async () => {
+          const action = pendingAction;
+          setShowPasscodeModal(false);
+          setPendingAction(null);
+          if (action === 'unlock') {
+            setEditMode(true);
+            showToast('Edit mode unlocked.');
+          } else if (action && 'deleteRb' in action) {
+            await performDelete(action.deleteRb);
+          }
+        }}
+        onCancel={() => {
+          setShowPasscodeModal(false);
+          setPendingAction(null);
+        }}
+      />
 
       {showModal && (
         <div className="modal">
@@ -302,7 +389,7 @@ const RunbooksPage: React.FC = () => {
           </form>
 
           {loading ? (
-            <p>Loading runbooks...</p>
+            <p className="muted-text">Loading runbooks...</p>
           ) : runbooks.length === 0 ? (
             <p className="muted-text">No runbooks matched your search.</p>
           ) : (
@@ -361,6 +448,18 @@ const RunbooksPage: React.FC = () => {
           <VoiceAssistant title="Ask About Runbooks (Voice & Chat)" />
         </aside>
       </div>
+
+      <ConfirmModal
+        open={Boolean(confirmDialog)}
+        title={confirmDialog?.title || 'Confirm'}
+        message={confirmDialog?.message || ''}
+        confirmLabel={confirmDialog?.confirmLabel || 'Confirm'}
+        danger={confirmDialog?.danger}
+        onConfirm={() => confirmDialog?.onConfirm()}
+        onCancel={() => setConfirmDialog(null)}
+      />
+
+      {toast && <div className="toast-banner">{toast}</div>}
     </div>
   );
 };

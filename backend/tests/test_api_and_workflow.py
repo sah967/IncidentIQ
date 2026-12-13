@@ -622,6 +622,138 @@ async def test_prompt_injection_and_pii_guardrails(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_early_stop_and_assistant_metric_summary(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    from app.db.models.telemetry import ServiceMetric
+
+    db_file = tmp_path / "test_metrics_early.db"
+    test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    test_session_maker = database.async_sessionmaker(
+        bind=test_engine,
+        class_=database.AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    async def override_get_async_session():
+        async with test_session_maker() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(database, "AsyncSessionLocal", test_session_maker)
+    monkeypatch.setattr(database, "get_async_session", override_get_async_session)
+
+    await database.init_db()
+
+    async with test_session_maker() as session:
+        session.add_all([
+            ServiceMetric(
+                service_name="search-service",
+                timestamp=datetime.now(timezone.utc),
+                metric_name="cpu_percent",
+                value=99.7,
+                labels={},
+            ),
+            ServiceMetric(
+                service_name="search-service",
+                timestamp=datetime.now(timezone.utc),
+                metric_name="cpu_percent",
+                value=25.0,
+                labels={},
+            ),
+        ])
+        await session.commit()
+
+    from app.api.v1.endpoints import assistant as assistant_ep
+    from app.core import security as security_mod
+
+    monkeypatch.setattr(security_mod.settings, "ADMIN_PASSCODE", "")
+    monkeypatch.setattr(assistant_ep.settings, "MISTRAL_API_KEY", "test-key")
+
+    captured = {}
+
+    async def fake_call_mistral(messages):
+        captured["system"] = messages[0]["content"]
+        return "Peak CPU on search-service reached 99.7%."
+
+    monkeypatch.setattr(assistant_ep, "_call_mistral", fake_call_mistral)
+
+    # Mock LLM for early-stop workflow (2 tool calls instead of 3)
+    async def fake_early_stop_llm(client, **kwargs):
+        schema_name = getattr(kwargs["config"].response_schema, "__name__", "")
+        if schema_name == "HypothesisListSchema":
+            payload = {
+                "hypotheses": [
+                    {
+                        "statement": "CPU spike from regex backtracking.",
+                        "initial_confidence": 0.8,
+                        "reasoning": "High CPU alert.",
+                    }
+                ]
+            }
+        elif schema_name == "ToolSelectionSchema":
+            payload = {
+                "tool_name": "inspect_metrics",
+                "service_name": "search-service",
+                "metric_name": "cpu_percent",
+                "target_hypothesis_id": "invalid",
+                "investigative_intent": "Check CPU spike",
+                "ready_to_conclude": True,
+            }
+        else:
+            payload = {
+                "root_cause_summary": "CPU pegged at 99.7%.",
+                "evaluated_hypotheses": [],
+                "detailed_postmortem_markdown": "# Post-Mortem",
+            }
+        return SimpleNamespace(text=json.dumps(payload))
+
+    monkeypatch.setattr("app.graph.nodes.hypothesis.generate_content_with_retry", fake_early_stop_llm)
+    monkeypatch.setattr("app.graph.nodes.investigator.generate_content_with_retry", fake_early_stop_llm)
+    monkeypatch.setattr("app.graph.nodes.synthesizer.generate_content_with_retry", fake_early_stop_llm)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Voice assistant infers 'search-service' and includes ServiceMetric summary
+        ask_res = await client.post(
+            "/assistant/ask",
+            json={"question": "What was the peak CPU on search-service?"},
+        )
+        assert ask_res.status_code == 200
+        assert "Service Metrics Summary (search-service)" in captured["system"]
+        assert "Max=99.7" in captured["system"]
+
+        # 2. Investigation with ready_to_conclude=True stops after 2 tool calls
+        inc_res = await client.post(
+            "/incidents/",
+            json={
+                "title": "search-service CPU spike",
+                "service_name": "search-service",
+                "severity": "SEV1",
+                "raw_alert_payload": "CPU hit 99.7% on search-service.",
+            },
+        )
+        assert inc_res.status_code == 201
+        inv_res = await client.post(f"/incidents/{inc_res.json()['id']}/investigate")
+        run_id = inv_res.json()["run_id"]
+        async with client.stream("GET", f"/incidents/{run_id}/stream") as sse_res:
+            async for _ in sse_res.aiter_lines():
+                pass
+        run_data = (await client.get(f"/incidents/runs/{run_id}")).json()
+        assert run_data["status"] == "COMPLETED"
+        assert len(run_data["tool_executions"]) == 2
+
+    await test_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_404_and_failed_investigation_handling(monkeypatch, tmp_path):
     db_file = tmp_path / "test_failed.db"
     test_engine = database.create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)

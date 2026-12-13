@@ -42,6 +42,7 @@ class IncidentState(TypedDict):
     # Loop bounds (prevents infinite cycles)
     iteration_count: int
     max_iterations: int
+    ready_to_conclude: bool
     
     # Final outputs
     investigation_status: str # "INVESTIGATING", "COMPLETED", "FAILED"

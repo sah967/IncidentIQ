@@ -23,6 +23,10 @@ class ToolSelectionSchema(BaseModel):
     log_keyword: Optional[str] = Field(default=None, description="Search keyword if tool is inspect_logs (e.g. 'timeout', 'FATAL', 'pool')")
     target_hypothesis_id: str = Field(description="The exact ID of the hypothesis currently being investigated")
     investigative_intent: str = Field(description="Specific question or fact we are verifying")
+    ready_to_conclude: bool = Field(
+        default=False,
+        description="Set true only if prior evidence plus this tool call gives conclusive proof (requires at least 2 tools total)",
+    )
 
 async def investigator_node(state: IncidentState, db: AsyncSession) -> dict:
     """
@@ -73,6 +77,7 @@ Rules:
 - For inspect_metrics: specify metric_name (e.g. 'active_db_connections', '5xx_error_rate', 'cpu_percent', 'memory_mb', 'circuit_breaker_state').
 - For inspect_logs: specify service_name='{state['service_name']}' and optionally log_level='ERROR' or log_keyword='pool'.
 - For inspect_deployments: specify service_name='{state['service_name']}'.
+- Set ready_to_conclude=true only if enough evidence has already been collected (at least 2 tool calls total) to conclude root cause cleanly.
 """
 
     logger.info("[InvestigatorNode] Selecting next diagnostic tool...")
@@ -158,5 +163,6 @@ Rules:
     return {
         "evidence_items": updated_evidence,
         "tool_history": updated_history,
-        "iteration_count": state.get("iteration_count", 0) + 1
+        "iteration_count": state.get("iteration_count", 0) + 1,
+        "ready_to_conclude": bool(selection.get("ready_to_conclude", False)),
     }

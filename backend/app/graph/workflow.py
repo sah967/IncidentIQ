@@ -83,9 +83,10 @@ def build_investigation_graph(
         tools_run = len(state.get("tool_history", []))
         iterations = state.get("iteration_count", 0)
         max_tools = state.get("max_iterations", 3)
-        if tools_run >= max_tools or iterations >= 7:
+        early_stop = tools_run >= 2 and bool(state.get("ready_to_conclude", False))
+        if early_stop or tools_run >= max_tools or iterations >= 7:
             logger.info(
-                f"[Workflow] Routing to Synthesizer (Tools run: {tools_run}, Iterations: {iterations})"
+                f"[Workflow] Routing to Synthesizer (Tools run: {tools_run}, Iterations: {iterations}, EarlyStop: {early_stop})"
             )
             return "synthesizer"
         logger.info(
@@ -174,6 +175,7 @@ async def run_investigation(run_id: UUID, incident_id: UUID, db_session_factory)
                 "tool_history": [],
                 "iteration_count": 0,
                 "max_iterations": 3,
+                "ready_to_conclude": False,
                 "investigation_status": "INVESTIGATING",
                 "root_cause_conclusion": None,
                 "final_postmortem": None,

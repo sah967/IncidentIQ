@@ -32,5 +32,6 @@ out/
 build/
 dist/
 
-# Logs
+# Logs & local databases
 *.log
+*.db

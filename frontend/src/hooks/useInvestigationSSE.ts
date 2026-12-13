@@ -11,6 +11,26 @@ export interface EventPayload {
   payload: any;
 }
 
+export interface MetricPoint {
+  timestamp: string;
+  value: number;
+}
+
+export interface LogEntryItem {
+  timestamp: string;
+  level: string;
+  message: string;
+}
+
+export interface DeploymentEntryItem {
+  version: string;
+  commit_sha: string;
+  author: string;
+  deployed_at: string;
+  description: string;
+  diff_summary?: string;
+}
+
 export interface ToolTraceItem {
   id?: string;
   tool_name: string;
@@ -18,6 +38,13 @@ export interface ToolTraceItem {
   summary: string;
   duration_ms: number;
   status?: string;
+  recentPoints?: MetricPoint[];
+  metricMin?: number;
+  metricMax?: number;
+  metricLatest?: number;
+  anomalyDetected?: boolean;
+  logs?: LogEntryItem[];
+  deployments?: DeploymentEntryItem[];
 }
 
 export interface FinalReportData {
@@ -26,18 +53,30 @@ export interface FinalReportData {
 }
 
 function mapRunTools(run: InvestigationRunResponse): ToolTraceItem[] {
-  return (run.tool_executions || []).map((t) => ({
-    id: t.id,
-    tool_name: t.tool_name,
-    arguments: t.input_arguments,
-    summary: t.output_result?.anomaly_detail
-      ? `${t.output_result.anomaly_detail}`
-      : t.output_result?.count !== undefined
-      ? `Returned ${t.output_result.count} record(s).`
-      : t.status,
-    duration_ms: t.duration_ms,
-    status: t.status,
-  }));
+  return (run.tool_executions || []).map((t) => {
+    const out = t.output_result || {};
+    return {
+      id: t.id,
+      tool_name: t.tool_name,
+      arguments: t.input_arguments,
+      summary: out.anomaly_detail
+        ? `${out.anomaly_detail}`
+        : out.count !== undefined
+        ? `Returned ${out.count} record(s).`
+        : out.data_point_count !== undefined
+        ? `Analyzed ${out.data_point_count} data points (Latest=${out.latest}, Max=${out.max}).`
+        : t.status,
+      duration_ms: t.duration_ms,
+      status: t.status,
+      recentPoints: Array.isArray(out.recent_points) ? out.recent_points : undefined,
+      metricMin: typeof out.min === 'number' ? out.min : undefined,
+      metricMax: typeof out.max === 'number' ? out.max : undefined,
+      metricLatest: typeof out.latest === 'number' ? out.latest : undefined,
+      anomalyDetected: Boolean(out.anomaly_detected),
+      logs: Array.isArray(out.logs) ? out.logs : undefined,
+      deployments: Array.isArray(out.deployments) ? out.deployments : undefined,
+    };
+  });
 }
 
 export const useInvestigationSSE = (runId: string) => {
@@ -48,6 +87,8 @@ export const useInvestigationSSE = (runId: string) => {
   const [hypotheses, setHypotheses] = useState<HypothesisResponse[]>([]);
   const [toolExecutions, setToolExecutions] = useState<ToolTraceItem[]>([]);
   const [finalReport, setFinalReport] = useState<FinalReportData | null>(null);
+  const [startedAt, setStartedAt] = useState<string | null>(null);
+  const [completedAt, setCompletedAt] = useState<string | null>(null);
 
   useEffect(() => {
     if (!runId) return;
@@ -63,14 +104,18 @@ export const useInvestigationSSE = (runId: string) => {
     setHypotheses([]);
     setToolExecutions([]);
     setFinalReport(null);
+    setStartedAt(null);
+    setCompletedAt(null);
 
     const hydrateFromRun = (run: InvestigationRunResponse) => {
       if (cancelled) return;
+      setStartedAt(run.started_at || null);
+      setCompletedAt(run.completed_at || null);
       if (run.hypotheses && run.hypotheses.length > 0) {
         setHypotheses(run.hypotheses);
       }
       if (run.tool_executions && run.tool_executions.length > 0) {
-        setToolExecutions((prev) => (prev.length >= run.tool_executions.length ? prev : mapRunTools(run)));
+        setToolExecutions(mapRunTools(run));
       }
       if (run.status === 'COMPLETED') {
         setFinalReport({
@@ -86,10 +131,10 @@ export const useInvestigationSSE = (runId: string) => {
     };
 
     const start = async () => {
-      // Check current DB state first so opening past runs renders immediately
       try {
         const existingRun = await getInvestigationRun(runId);
         if (cancelled) return;
+        setStartedAt(existingRun.started_at || null);
         if (existingRun.status === 'COMPLETED' || existingRun.status === 'FAILED') {
           hydrateFromRun(existingRun);
           return;
@@ -154,7 +199,6 @@ export const useInvestigationSSE = (runId: string) => {
             closedByClient = true;
             source?.close();
 
-            // Hydrate persisted evidence_items linked to hypotheses
             try {
               const runDetail = await getInvestigationRun(runId);
               hydrateFromRun(runDetail);
@@ -201,5 +245,15 @@ export const useInvestigationSSE = (runId: string) => {
     };
   }, [runId]);
 
-  return { events, status, completed, error, hypotheses, toolExecutions, finalReport };
+  return {
+    events,
+    status,
+    completed,
+    error,
+    hypotheses,
+    toolExecutions,
+    finalReport,
+    startedAt,
+    completedAt,
+  };
 };

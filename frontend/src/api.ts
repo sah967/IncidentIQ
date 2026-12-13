@@ -39,31 +39,19 @@ export const verifyAdminKey = async (key: string): Promise<boolean> => {
   return true;
 };
 
-export const ensureAdminAccess = async (): Promise<boolean> => {
+export const hasValidAdminSession = async (): Promise<boolean> => {
   const { passcode_required } = await getAdminStatus();
   if (!passcode_required) return true;
 
   const existing = getAdminKey();
-  if (existing) {
-    try {
-      await verifyAdminKey(existing);
-      return true;
-    } catch {
-      clearAdminKey();
-    }
-  }
+  if (!existing) return false;
 
-  const entered = window.prompt('Admin Passcode required for this action:');
-  if (!entered || !entered.trim()) {
-    return false;
-  }
   try {
-    await verifyAdminKey(entered);
-    setAdminKey(entered);
+    await verifyAdminKey(existing);
     return true;
   } catch {
     clearAdminKey();
-    throw new Error('Invalid admin passcode.');
+    return false;
   }
 };
 

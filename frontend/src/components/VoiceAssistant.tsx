@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
 import {
   askAssistant,
   AssistantSource,
@@ -55,6 +56,7 @@ const VoiceAssistant: React.FC<Props> = ({
   const [statusInfo, setStatusInfo] = useState<AssistantStatus | null>(null);
 
   const panelRef = useRef<HTMLElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<any>(null);
   const dragOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
 
@@ -74,6 +76,10 @@ const VoiceAssistant: React.FC<Props> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, loading]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -290,6 +296,12 @@ const VoiceAssistant: React.FC<Props> = ({
                   : 'Mistral key not set (using fallback)'}
               </span>
             )}
+            <span
+              className="guardrail-tag"
+              title="Prompt-injection filtering and PII/secret redaction enabled"
+            >
+              Injection &amp; PII Guard
+            </span>
           </div>
           <div className="assistant-controls">
             <label className="speak-toggle">
@@ -359,18 +371,24 @@ const VoiceAssistant: React.FC<Props> = ({
 
             <div className={`chat-log ${maximized ? 'chat-log-maximized' : ''}`}>
               {messages.length === 0 ? (
-              <p className="muted-text">
-                Ask any technology, incident, or runbook question by typing or clicking{' '}
-                <strong>Speak</strong> — uses your 42-doc RAG knowledge base plus general tech Q&amp;A. Drag the{' '}
-                <code>⋮⋮</code> header to move this box anywhere!
-              </p>
+                <p className="muted-text">
+                  Ask any technology, incident, or runbook question by typing or clicking{' '}
+                  <strong>Speak</strong> — uses your 42-doc RAG knowledge base plus general tech Q&amp;A. Drag the{' '}
+                  <code>⋮⋮</code> header to move this box anywhere!
+                </p>
               ) : (
                 messages.map((m, idx) => (
                   <div key={idx} className={`chat-bubble chat-${m.role}`}>
                     <div className="chat-role">
                       {m.role === 'user' ? 'You' : `Assistant${m.provider ? ` (${m.provider})` : ''}`}
                     </div>
-                    <div className="chat-text">{m.content}</div>
+                    <div className="chat-text">
+                      {m.role === 'assistant' ? (
+                        <ReactMarkdown>{m.content}</ReactMarkdown>
+                      ) : (
+                        m.content
+                      )}
+                    </div>
                     {m.sources && m.sources.length > 0 && (
                       <div className="chat-sources">
                         {m.sources.map((s, sIdx) => (
@@ -383,7 +401,8 @@ const VoiceAssistant: React.FC<Props> = ({
                   </div>
                 ))
               )}
-              {loading && <p className="muted-text">Searching runbooks & thinking...</p>}
+              {loading && <p className="muted-text">Searching runbooks &amp; thinking...</p>}
+              <div ref={chatEndRef} />
             </div>
 
             <form onSubmit={handleSubmit} className="assistant-form">
@@ -393,6 +412,7 @@ const VoiceAssistant: React.FC<Props> = ({
                 onClick={toggleVoiceInput}
                 disabled={loading}
               >
+                {listening && <span className="pulse-dot" aria-hidden="true" />}
                 {listening ? 'Listening...' : 'Speak'}
               </button>
               <input

@@ -23,18 +23,17 @@ STATIC_DIR = BACKEND_DIR / "static"
 
 
 async def _seed_if_empty() -> None:
-    """Populate runbooks and sample telemetry on a fresh database."""
+    """Sync missing runbooks and populate sample telemetry on a fresh database."""
     async for session in database.get_async_session():
         try:
-            rb_count = (await session.execute(select(func.count(Runbook.id)))).scalar_one()
             inc_count = (await session.execute(select(func.count(Incident.id)))).scalar_one()
         except Exception as exc:
             logger.warning("Skipping startup seed check: %s", exc)
             return
         break
 
-    if rb_count == 0:
-        await seed_runbooks_data()
+    # Safe incremental sync: seed_runbooks_data skips any titles already present
+    await seed_runbooks_data()
     if inc_count == 0:
         await seed_canonical_scenario()
 

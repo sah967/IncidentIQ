@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   clearAdminKey,
@@ -6,7 +6,7 @@ import {
   getIncident,
   createIncident,
   deleteIncident,
-  ensureAdminAccess,
+  hasValidAdminSession,
   startInvestigation,
   IncidentResponse,
   IncidentCreate,
@@ -14,6 +14,8 @@ import {
 } from '../api';
 import IncidentForm from '../components/IncidentForm';
 import VoiceAssistant from '../components/VoiceAssistant';
+import AdminPasscodeModal from '../components/AdminPasscodeModal';
+import ConfirmModal from '../components/ConfirmModal';
 
 const IncidentList: React.FC = () => {
   const [incidents, setIncidents] = useState<IncidentResponse[]>([]);
@@ -28,6 +30,30 @@ const IncidentList: React.FC = () => {
   const [pageError, setPageError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(true);
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState('');
+  const [severityFilter, setSeverityFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+
+  // Masked admin passcode modal state
+  const [pendingDeleteInc, setPendingDeleteInc] = useState<IncidentResponse | null>(null);
+  const [showPasscodeModal, setShowPasscodeModal] = useState(false);
+
+  // Confirm delete, alert preview & toast state
+  const [confirmDeleteInc, setConfirmDeleteInc] = useState<IncidentResponse | null>(null);
+  const [previewAlertId, setPreviewAlertId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast(msg);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3000);
+  };
+
   const navigate = useNavigate();
 
   const loadIncidents = async () => {
@@ -47,6 +73,27 @@ const IncidentList: React.FC = () => {
     loadIncidents();
   }, []);
 
+  const kpis = useMemo(() => {
+    const total = incidents.length;
+    const sev1 = incidents.filter((i) => i.severity === 'SEV1').length;
+    const active = incidents.filter((i) => i.status === 'OPEN' || i.status === 'INVESTIGATING').length;
+    const resolved = incidents.filter((i) => i.status === 'RESOLVED').length;
+    return { total, sev1, active, resolved };
+  }, [incidents]);
+
+  const filteredIncidents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return incidents.filter((inc) => {
+      if (severityFilter !== 'ALL' && inc.severity !== severityFilter) return false;
+      if (statusFilter !== 'ALL' && inc.status !== statusFilter) return false;
+      if (q) {
+        const hay = `${inc.title} ${inc.service_name} ${inc.raw_alert_payload}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [incidents, searchQuery, severityFilter, statusFilter]);
+
   const handleCreate = async (payload: IncidentCreate) => {
     setSubmitting(true);
     setFormError(null);
@@ -54,6 +101,7 @@ const IncidentList: React.FC = () => {
       await createIncident(payload);
       setShowForm(false);
       await loadIncidents();
+      showToast('Incident created.');
     } catch (err: any) {
       const detail = err?.response?.data?.detail;
       setFormError(
@@ -81,20 +129,19 @@ const IncidentList: React.FC = () => {
     }
   };
 
-  const handleDelete = async (inc: IncidentResponse) => {
-    if (!window.confirm(`Delete incident "${inc.title}" and all of its investigation runs?`)) {
-      return;
-    }
+  const performDelete = async (inc: IncidentResponse) => {
     setDeletingId(inc.id);
     setPageError(null);
     try {
-      const allowed = await ensureAdminAccess();
-      if (!allowed) return;
       await deleteIncident(inc.id);
       if (expandedId === inc.id) {
         setExpandedId(null);
       }
+      if (previewAlertId === inc.id) {
+        setPreviewAlertId(null);
+      }
       await loadIncidents();
+      showToast('Incident deleted.');
     } catch (err: any) {
       if (err?.response?.status === 403) {
         clearAdminKey();
@@ -102,6 +149,26 @@ const IncidentList: React.FC = () => {
       setPageError(err?.response?.data?.detail || err?.message || 'Failed to delete incident.');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleDelete = (inc: IncidentResponse) => {
+    setConfirmDeleteInc(inc);
+  };
+
+  const confirmDeleteAction = async (inc: IncidentResponse) => {
+    setConfirmDeleteInc(null);
+    setPageError(null);
+    try {
+      const ok = await hasValidAdminSession();
+      if (!ok) {
+        setPendingDeleteInc(inc);
+        setShowPasscodeModal(true);
+        return;
+      }
+      await performDelete(inc);
+    } catch (err: any) {
+      setPageError(err?.response?.data?.detail || err?.message || 'Unable to verify admin access.');
     }
   };
 
@@ -125,7 +192,12 @@ const IncidentList: React.FC = () => {
   return (
     <div className="container">
       <div className="header-row">
-        <h1>IncidentIQ — Incidents</h1>
+        <div>
+          <h1>Incidents Console</h1>
+          <p className="muted-text" style={{ margin: 0 }}>
+            Monitor active alerts, launch autonomous AI investigations, and review historical root-cause reports.
+          </p>
+        </div>
         <div className="header-actions">
           <button className="btn-ghost" onClick={() => setShowGuide((prev) => !prev)}>
             {showGuide ? 'Hide Guide' : 'How to Test'}
@@ -137,8 +209,27 @@ const IncidentList: React.FC = () => {
               setShowForm(true);
             }}
           >
-            Create Incident
+            + Create Incident
           </button>
+        </div>
+      </div>
+
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-label">Total Incidents</div>
+          <div className="kpi-value">{kpis.total}</div>
+        </div>
+        <div className="kpi-card kpi-card-critical">
+          <div className="kpi-label">SEV1 Critical</div>
+          <div className="kpi-value kpi-critical">{kpis.sev1}</div>
+        </div>
+        <div className="kpi-card kpi-card-active">
+          <div className="kpi-label">Open / Active</div>
+          <div className="kpi-value kpi-active">{kpis.active}</div>
+        </div>
+        <div className="kpi-card kpi-card-resolved">
+          <div className="kpi-label">Resolved</div>
+          <div className="kpi-value kpi-resolved">{kpis.resolved}</div>
         </div>
       </div>
 
@@ -148,10 +239,10 @@ const IncidentList: React.FC = () => {
           <ol className="guide-steps">
             <li>
               Click <strong>Investigate</strong> (or <strong>View Report</strong>) on any problem in the table below — or click{' '}
-              <strong>Create Incident</strong> and choose one of the 12 one-click sample scenarios (including <em>Simple</em> everyday cases).
+              <strong>+ Create Incident</strong> and choose one of the 12 one-click sample scenarios (including <em>Simple</em> everyday cases).
             </li>
             <li>
-              Watch the AI detective check troubleshooting guides, error logs, graphs, and recent code changes live.
+              Watch the AI detective check troubleshooting guides, error logs, metric graphs, and recent code changes live.
             </li>
             <li>
               Read the plain-English <strong>Root Cause</strong>, hypothesis confidence cards, and full report.
@@ -171,14 +262,75 @@ const IncidentList: React.FC = () => {
         />
       )}
 
+      <AdminPasscodeModal
+        open={showPasscodeModal}
+        title="Admin Passcode Required"
+        description={
+          pendingDeleteInc
+            ? `Enter the admin passcode to delete "${pendingDeleteInc.title}".`
+            : 'Enter the admin passcode to continue.'
+        }
+        onSuccess={async () => {
+          const target = pendingDeleteInc;
+          setShowPasscodeModal(false);
+          setPendingDeleteInc(null);
+          if (target) {
+            await performDelete(target);
+          }
+        }}
+        onCancel={() => {
+          setShowPasscodeModal(false);
+          setPendingDeleteInc(null);
+        }}
+      />
+
       <div className="workspace-layout">
         <div className="workspace-main">
+          <div className="filter-toolbar">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter incidents by title, service, or alert..."
+            />
+            <select value={severityFilter} onChange={(e) => setSeverityFilter(e.target.value)}>
+              <option value="ALL">All Severities</option>
+              <option value="SEV1">SEV1</option>
+              <option value="SEV2">SEV2</option>
+              <option value="SEV3">SEV3</option>
+            </select>
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="ALL">All Statuses</option>
+              <option value="OPEN">OPEN</option>
+              <option value="INVESTIGATING">INVESTIGATING</option>
+              <option value="RESOLVED">RESOLVED</option>
+            </select>
+            {(searchQuery || severityFilter !== 'ALL' || statusFilter !== 'ALL') && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSeverityFilter('ALL');
+                  setStatusFilter('ALL');
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
           {loading ? (
-            <p>Loading incidents...</p>
-          ) : incidents.length === 0 ? (
-            <p>No incidents yet. Click "Create Incident" to create one.</p>
+            <p className="muted-text">Loading incidents...</p>
+          ) : filteredIncidents.length === 0 ? (
+            <p className="muted-text">
+              {incidents.length === 0
+                ? 'No incidents yet. Click "+ Create Incident" to create one.'
+                : 'No incidents match your current filter.'}
+            </p>
           ) : (
-            <table>
+            <div className="table-wrap">
+              <table>
               <thead>
                 <tr>
                   <th>Title</th>
@@ -189,7 +341,7 @@ const IncidentList: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {incidents.map((inc) => {
+                {filteredIncidents.map((inc) => {
                   const isExpanded = expandedId === inc.id;
                   const pastRuns = runsByIncident[inc.id] || [];
                   const runCount = inc.run_count ?? 0;
@@ -197,7 +349,27 @@ const IncidentList: React.FC = () => {
                   return (
                     <React.Fragment key={inc.id}>
                       <tr>
-                        <td>{inc.title}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="incident-title-btn"
+                            onClick={() =>
+                              setPreviewAlertId(previewAlertId === inc.id ? null : inc.id)
+                            }
+                            title="Click to toggle alert payload preview"
+                          >
+                            {inc.title}
+                          </button>
+                          <div className="incident-submeta">
+                            Created {new Date(inc.created_at).toLocaleString()}
+                            {inc.resolved_at
+                              ? ` • Resolved ${new Date(inc.resolved_at).toLocaleString()}`
+                              : ''}
+                          </div>
+                          {previewAlertId === inc.id && (
+                            <pre className="alert-preview-box">{inc.raw_alert_payload}</pre>
+                          )}
+                        </td>
                         <td>
                           <code>{inc.service_name}</code>
                         </td>
@@ -292,6 +464,7 @@ const IncidentList: React.FC = () => {
                 })}
               </tbody>
             </table>
+            </div>
           )}
         </div>
 
@@ -299,6 +472,22 @@ const IncidentList: React.FC = () => {
           <VoiceAssistant title="Ask IncidentIQ (Voice & Chat)" />
         </aside>
       </div>
+
+      <ConfirmModal
+        open={Boolean(confirmDeleteInc)}
+        title="Delete Incident"
+        message={
+          confirmDeleteInc
+            ? `Delete incident "${confirmDeleteInc.title}" and all of its investigation runs?`
+            : ''
+        }
+        confirmLabel="Delete Incident"
+        danger
+        onConfirm={() => confirmDeleteInc && confirmDeleteAction(confirmDeleteInc)}
+        onCancel={() => setConfirmDeleteInc(null)}
+      />
+
+      {toast && <div className="toast-banner">{toast}</div>}
     </div>
   );
 };

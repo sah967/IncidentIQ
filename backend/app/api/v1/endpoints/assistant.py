@@ -4,7 +4,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -186,6 +186,15 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
         if len(retrieved_docs) >= 4:
             break
 
+    # Infer service name if user mentioned a monitored service directly in the question
+    if not inferred_service:
+        known_res = await db.execute(select(ServiceMetric.service_name).distinct())
+        q_lower = safe_question.lower()
+        for svc in known_res.scalars().all():
+            if svc and svc.lower() in q_lower:
+                inferred_service = svc
+                break
+
     # Include recent raw telemetry if service is known and no completed run exists yet
     if inferred_service and (run is None or run.status != "COMPLETED"):
         logs_res = await db.execute(
@@ -197,8 +206,29 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
         logs = logs_res.scalars().all()
         if logs:
             incident_context_parts.append(
-                "Recent Logs:\n" + "\n".join(f"- [{l.level}] {l.message}" for l in logs)
+                f"Recent Logs ({inferred_service}):\n" + "\n".join(f"- [{l.level}] {l.message}" for l in logs)
             )
+
+        metrics_res = await db.execute(
+            select(
+                ServiceMetric.metric_name,
+                func.min(ServiceMetric.value),
+                func.max(ServiceMetric.value),
+                func.avg(ServiceMetric.value),
+            )
+            .where(ServiceMetric.service_name == inferred_service)
+            .group_by(ServiceMetric.metric_name)
+        )
+        metric_rows = metrics_res.all()
+        if metric_rows:
+            incident_context_parts.append(
+                f"Service Metrics Summary ({inferred_service}):\n"
+                + "\n".join(
+                    f"- {m_name}: Min={round(m_min, 2)}, Max={round(m_max, 2)}, Avg={round(m_avg, 2)}"
+                    for m_name, m_min, m_max, m_avg in metric_rows
+                )
+            )
+
         dep_res = await db.execute(
             select(DeploymentHistory)
             .where(DeploymentHistory.service_name == inferred_service)
@@ -208,7 +238,7 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
         deps = dep_res.scalars().all()
         if deps:
             incident_context_parts.append(
-                "Recent Deployments:\n"
+                f"Recent Deployments ({inferred_service}):\n"
                 + "\n".join(f"- {d.version} ({d.commit_sha[:8]}) by {d.author}: {d.description}" for d in deps)
             )
 
