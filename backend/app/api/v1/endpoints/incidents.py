@@ -13,6 +13,7 @@ from ....schemas.incident import (
     InvestigationRunResponse,
 )
 from ....core import database
+from ....core.security import require_admin_key
 from app.graph import event_queue
 from app.graph.workflow import run_investigation
 
@@ -144,7 +145,11 @@ async def start_investigation(
     return {"run_id": str(run.id), "status": run.status}
 
 
-@router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{incident_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_admin_key)],
+)
 async def delete_incident(incident_id: UUID, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(models.Incident)

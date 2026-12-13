@@ -28,3 +28,5 @@ services:
         sync: false
       - key: MISTRAL_MODEL
         value: mistral-small-latest
+      - key: ADMIN_PASSCODE
+        sync: false

@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from ....core import database
 from ....core.config import settings
+from ....core.guardrails import detect_prompt_injection, redact_secrets_and_pii
 from ....core.llm_client import generate_content_with_retry, get_genai_client
 from ....db import models
 from ....db.models.telemetry import DeploymentHistory, ServiceLog, ServiceMetric
@@ -89,6 +90,21 @@ async def _call_gemini_fallback(system_prompt: str, messages: List[dict]) -> str
 @router.post("/ask", response_model=AssistantAskResponse)
 async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get_db)):
     """RAG-powered conversational Q&A endpoint for the Voice Assistant."""
+    injection_hits = detect_prompt_injection(req.question)
+    for msg in req.history[-6:]:
+        injection_hits.extend(detect_prompt_injection(msg.content))
+    if injection_hits:
+        unique_hits = sorted(set(injection_hits))
+        logger.warning("Blocked prompt injection in /assistant/ask: %s", unique_hits)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Request blocked by AI security guardrail (prompt injection detected: {', '.join(unique_hits)}).",
+        )
+
+    safe_question, q_redactions = redact_secrets_and_pii(req.question)
+    if q_redactions:
+        logger.info("Redacted sensitive fields from assistant question: %s", q_redactions)
+
     inferred_service: Optional[str] = req.service_name
     incident_context_parts: List[str] = []
 
@@ -196,7 +212,7 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
                 + "\n".join(f"- {d.version} ({d.commit_sha[:8]}) by {d.author}: {d.description}" for d in deps)
             )
 
-    runbooks_block = (
+    runbooks_block, _ = redact_secrets_and_pii(
         "\n\n---\n\n".join(
             f"Title: {d.title} (Category: {d.category}, Service: {d.service_name or 'General'})\n{d.content}"
             for d in retrieved_docs
@@ -204,7 +220,9 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
         if retrieved_docs
         else "No matching runbooks found."
     )
-    incident_block = "\n\n".join(incident_context_parts) if incident_context_parts else "No specific incident selected."
+    incident_block, _ = redact_secrets_and_pii(
+        "\n\n".join(incident_context_parts) if incident_context_parts else "No specific incident selected."
+    )
 
     system_prompt = (
         "You are IncidentIQ Voice Assistant, a helpful and accurate Site Reliability Engineering (SRE) and technology copilot.\n"
@@ -219,8 +237,9 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
 
     messages = [{"role": "system", "content": system_prompt}]
     for msg in req.history[-6:]:
-        messages.append({"role": msg.role, "content": msg.content})
-    messages.append({"role": "user", "content": req.question})
+        safe_hist, _ = redact_secrets_and_pii(msg.content)
+        messages.append({"role": msg.role, "content": safe_hist})
+    messages.append({"role": "user", "content": safe_question})
 
     if settings.MISTRAL_API_KEY.strip():
         try:

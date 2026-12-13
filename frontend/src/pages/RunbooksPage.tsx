@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  clearAdminKey,
   createRunbook,
   deleteRunbook,
+  ensureAdminAccess,
   listRunbooks,
   RunbookResponse,
 } from '../api';
@@ -102,6 +104,10 @@ const RunbooksPage: React.FC = () => {
       setContent('');
       await loadRunbooks(search, category);
     } catch (err: any) {
+      if (err?.response?.status === 403) {
+        clearAdminKey();
+        setEditMode(false);
+      }
       setFormError(err?.response?.data?.detail || err?.message || 'Failed to create runbook.');
     } finally {
       setSubmitting(false);
@@ -113,16 +119,22 @@ const RunbooksPage: React.FC = () => {
     setDeletingId(rb.id);
     setError(null);
     try {
+      const allowed = await ensureAdminAccess();
+      if (!allowed) return;
       await deleteRunbook(rb.id);
       await loadRunbooks(search, category);
     } catch (err: any) {
+      if (err?.response?.status === 403) {
+        clearAdminKey();
+        setEditMode(false);
+      }
       setError(err?.response?.data?.detail || err?.message || 'Failed to delete runbook.');
     } finally {
       setDeletingId(null);
     }
   };
 
-  const toggleEditMode = () => {
+  const toggleEditMode = async () => {
     if (editMode) {
       setEditMode(false);
       setShowModal(false);
@@ -131,8 +143,16 @@ const RunbooksPage: React.FC = () => {
     const confirmed = window.confirm(
       'Notice (Building Phase): Uploading, editing, or deleting runbooks directly changes the AI knowledge base. Please proceed only if you have technical knowledge of these systems. Enable edit mode?'
     );
-    if (confirmed) {
-      setEditMode(true);
+    if (!confirmed) return;
+
+    setError(null);
+    try {
+      const allowed = await ensureAdminAccess();
+      if (allowed) {
+        setEditMode(true);
+      }
+    } catch (err: any) {
+      setError(err?.response?.data?.detail || err?.message || 'Admin verification failed.');
     }
   };
 

@@ -8,6 +8,65 @@ export const api = axios.create({
   timeout: 15000,
 });
 
+const ADMIN_KEY_STORAGE = 'incidentiq_admin_key';
+
+export const getAdminKey = (): string => sessionStorage.getItem(ADMIN_KEY_STORAGE) || '';
+
+export const setAdminKey = (key: string): void => {
+  sessionStorage.setItem(ADMIN_KEY_STORAGE, key.trim());
+};
+
+export const clearAdminKey = (): void => {
+  sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+};
+
+api.interceptors.request.use((config) => {
+  const key = getAdminKey();
+  if (key) {
+    config.headers = config.headers || {};
+    config.headers['X-Admin-Key'] = key;
+  }
+  return config;
+});
+
+export const getAdminStatus = async (): Promise<{ passcode_required: boolean }> => {
+  const res = await api.get<{ passcode_required: boolean }>('/runbooks/admin-status');
+  return res.data;
+};
+
+export const verifyAdminKey = async (key: string): Promise<boolean> => {
+  await api.post('/runbooks/verify-admin', {}, { headers: { 'X-Admin-Key': key.trim() } });
+  return true;
+};
+
+export const ensureAdminAccess = async (): Promise<boolean> => {
+  const { passcode_required } = await getAdminStatus();
+  if (!passcode_required) return true;
+
+  const existing = getAdminKey();
+  if (existing) {
+    try {
+      await verifyAdminKey(existing);
+      return true;
+    } catch {
+      clearAdminKey();
+    }
+  }
+
+  const entered = window.prompt('Admin Passcode required for this action:');
+  if (!entered || !entered.trim()) {
+    return false;
+  }
+  try {
+    await verifyAdminKey(entered);
+    setAdminKey(entered);
+    return true;
+  } catch {
+    clearAdminKey();
+    throw new Error('Invalid admin passcode.');
+  }
+};
+
 export interface IncidentCreate {
   title: string;
   service_name: string;

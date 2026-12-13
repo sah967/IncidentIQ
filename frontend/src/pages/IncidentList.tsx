@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  clearAdminKey,
   listIncidents,
   getIncident,
   createIncident,
   deleteIncident,
+  ensureAdminAccess,
   startInvestigation,
   IncidentResponse,
   IncidentCreate,
@@ -86,12 +88,17 @@ const IncidentList: React.FC = () => {
     setDeletingId(inc.id);
     setPageError(null);
     try {
+      const allowed = await ensureAdminAccess();
+      if (!allowed) return;
       await deleteIncident(inc.id);
       if (expandedId === inc.id) {
         setExpandedId(null);
       }
       await loadIncidents();
     } catch (err: any) {
+      if (err?.response?.status === 403) {
+        clearAdminKey();
+      }
       setPageError(err?.response?.data?.detail || err?.message || 'Failed to delete incident.');
     } finally {
       setDeletingId(null);

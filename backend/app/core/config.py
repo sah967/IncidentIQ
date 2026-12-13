@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     APP_PORT: int = 8000
     ALLOWED_ORIGINS: str = "*"
     AUTO_SEED_ON_STARTUP: bool = True
+    ADMIN_PASSCODE: str = Field(
+        default="",
+        description="Optional admin passcode required via X-Admin-Key header for delete/upload routes",
+    )
 
     # AI & LLM Settings
     GEMINI_API_KEY: str = Field(default="", description="Google Gemini API Key")
