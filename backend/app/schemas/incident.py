@@ -9,7 +9,12 @@ class IncidentCreate(BaseModel):
     title: str = Field(..., min_length=5, max_length=255, description="Brief summary of the incident")
     service_name: str = Field(..., min_length=2, max_length=100, description="Affected service, e.g. payment-service")
     severity: str = Field(default="SEV2", pattern="^(SEV1|SEV2|SEV3)$", description="Severity: SEV1, SEV2, or SEV3")
-    raw_alert_payload: str = Field(..., min_length=10, description="Raw alert text, error message, or JSON payload")
+    raw_alert_payload: str = Field(
+        ...,
+        min_length=10,
+        max_length=8000,
+        description="Raw alert text, error message, or JSON payload",
+    )
 
 # --- Response Sub-Entities ---
 

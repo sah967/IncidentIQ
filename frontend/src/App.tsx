@@ -5,8 +5,8 @@ import InvestigationView from './pages/InvestigationView';
 import RunbooksPage from './pages/RunbooksPage';
 
 const App: React.FC = () => {
-  // Always open in dark mode on initial load / refresh; user can still toggle per session.
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  // Always open in light (white) mode on initial load / refresh; user can still toggle per session.
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);

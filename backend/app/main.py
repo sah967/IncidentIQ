@@ -4,9 +4,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.api.v1.endpoints import assistant, incidents, runbooks, streams
 from app.core import database
@@ -67,8 +67,18 @@ def create_app() -> FastAPI:
     health = APIRouter()
 
     @health.get("/health", tags=["health"])
-    async def health_check() -> dict:
-        return {"status": "ok"}
+    async def health_check():
+        try:
+            async for session in database.get_async_session():
+                await session.execute(text("SELECT 1"))
+                break
+            return {"status": "ok", "database": "ok"}
+        except Exception as exc:
+            logger.warning("Health check DB ping failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={"status": "error", "database": "unavailable"},
+            )
 
     app.include_router(health)
     app.include_router(incidents.router)

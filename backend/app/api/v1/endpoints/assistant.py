@@ -12,6 +12,7 @@ from ....core import database
 from ....core.config import settings
 from ....core.guardrails import detect_prompt_injection, redact_secrets_and_pii
 from ....core.llm_client import generate_content_with_retry, get_genai_client
+from ....core.rate_limit import rate_limit
 from ....db import models
 from ....db.models.telemetry import DeploymentHistory, ServiceLog, ServiceMetric
 from ....rag.hybrid_retriever import RetrievedDocument, hybrid_retriever
@@ -65,7 +66,7 @@ async def _call_mistral(messages: List[dict]) -> str:
         logger.error("Mistral API error (%s): %s", resp.status_code, detail)
         raise HTTPException(
             status_code=resp.status_code,
-            detail=f"Mistral API error ({resp.status_code}): {detail}",
+            detail="AI assistant provider is temporarily unavailable.",
         )
 
     data = resp.json()
@@ -87,7 +88,11 @@ async def _call_gemini_fallback(system_prompt: str, messages: List[dict]) -> str
     return (response.text or "").strip()
 
 
-@router.post("/ask", response_model=AssistantAskResponse)
+@router.post(
+    "/ask",
+    response_model=AssistantAskResponse,
+    dependencies=[Depends(rate_limit("assistant_ask", max_requests=25, window_seconds=60))],
+)
 async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get_db)):
     """RAG-powered conversational Q&A endpoint for the Voice Assistant."""
     injection_hits = detect_prompt_injection(req.question)
@@ -278,23 +283,43 @@ async def ask_assistant(req: AssistantAskRequest, db: AsyncSession = Depends(get
             model_name = settings.MISTRAL_MODEL
         except HTTPException as mistral_err:
             if mistral_err.status_code in (402, 429) and settings.GEMINI_API_KEY.strip():
-                logger.warning(
-                    "Mistral unavailable (%s); falling back to Gemini.",
-                    mistral_err.detail,
-                )
-                answer = await _call_gemini_fallback(system_prompt, messages)
-                provider = "gemini-fallback"
-                model_name = settings.GEMINI_MODEL
+                logger.warning("Mistral rate-limited/unavailable (%s); falling back to Gemini.", mistral_err.status_code)
+                try:
+                    answer = await _call_gemini_fallback(system_prompt, messages)
+                    provider = "gemini-fallback"
+                    model_name = settings.GEMINI_MODEL
+                except Exception as gemini_err:
+                    logger.error("Gemini fallback failed after Mistral %s: %s", mistral_err.status_code, gemini_err)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="AI assistant is temporarily busy or unavailable. Please try again shortly.",
+                    ) from gemini_err
             else:
-                raise HTTPException(status_code=502, detail=mistral_err.detail) from mistral_err
+                raise HTTPException(
+                    status_code=502,
+                    detail="AI assistant is temporarily unavailable. Please try again shortly.",
+                ) from mistral_err
+        except Exception as exc:
+            logger.error("Unexpected Mistral call failure: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail="AI assistant is temporarily unavailable. Please try again shortly.",
+            ) from exc
     elif settings.GEMINI_API_KEY.strip():
-        answer = await _call_gemini_fallback(system_prompt, messages)
-        provider = "gemini-fallback"
-        model_name = settings.GEMINI_MODEL
+        try:
+            answer = await _call_gemini_fallback(system_prompt, messages)
+            provider = "gemini-fallback"
+            model_name = settings.GEMINI_MODEL
+        except Exception as gemini_err:
+            logger.error("Gemini assistant call failed: %s", gemini_err)
+            raise HTTPException(
+                status_code=503,
+                detail="AI assistant is temporarily busy or unavailable. Please try again shortly.",
+            ) from gemini_err
     else:
         raise HTTPException(
             status_code=503,
-            detail="MISTRAL_API_KEY is not configured in backend/.env.",
+            detail="AI assistant API keys are not configured on the server.",
         )
 
     sources = [

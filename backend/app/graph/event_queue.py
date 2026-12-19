@@ -91,6 +91,12 @@ def unsubscribe(run_id: uuid.UUID, sub_queue: asyncio.Queue) -> None:
         channel.subscribers.remove(sub_queue)
 
 
+def is_run_active(run_id: uuid.UUID) -> bool:
+    """Return True if *run_id* currently has an open, active event channel."""
+    channel = _channels.get(run_id)
+    return channel is not None and not channel.closed
+
+
 def close_queue(run_id: uuid.UUID) -> None:
     """Mark *run_id* as closed and signal end-of-stream to all subscribers."""
     channel = _channels.get(run_id)

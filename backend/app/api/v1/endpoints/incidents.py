@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Response, status, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -13,10 +14,13 @@ from ....schemas.incident import (
     InvestigationRunResponse,
 )
 from ....core import database
+from ....core.guardrails import detect_prompt_injection, redact_secrets_and_pii
+from ....core.rate_limit import rate_limit
 from ....core.security import require_admin_key
 from app.graph import event_queue
 from app.graph.workflow import run_investigation
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
 
@@ -43,9 +47,44 @@ def _build_incident_summary(inc: models.Incident) -> IncidentResponse:
     return resp
 
 
-@router.post("/", response_model=IncidentResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=IncidentResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("incidents_create", max_requests=15, window_seconds=60))],
+)
 async def create_incident(incident: IncidentCreate, db: AsyncSession = Depends(get_db)):
-    db_incident = models.Incident(**incident.model_dump())
+    hits = sorted(
+        set(
+            detect_prompt_injection(incident.title)
+            + detect_prompt_injection(incident.service_name)
+            + detect_prompt_injection(incident.raw_alert_payload)
+        )
+    )
+    if hits:
+        logger.warning("Blocked prompt injection in POST /incidents/: %s", hits)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Incident creation blocked by AI security guardrail "
+                f"(prompt injection detected: {', '.join(hits)})."
+            ),
+        )
+
+    safe_title, title_redactions = redact_secrets_and_pii(incident.title.strip())
+    safe_payload, payload_redactions = redact_secrets_and_pii(incident.raw_alert_payload.strip())
+    if title_redactions or payload_redactions:
+        logger.info(
+            "Redacted sensitive fields in POST /incidents/: %s",
+            sorted(set(title_redactions + payload_redactions)),
+        )
+
+    db_incident = models.Incident(
+        title=safe_title,
+        service_name=incident.service_name.strip(),
+        severity=incident.severity,
+        raw_alert_payload=safe_payload,
+    )
     db.add(db_incident)
     await db.commit()
     await db.refresh(db_incident)
@@ -106,7 +145,11 @@ async def get_incident(incident_id: UUID, db: AsyncSession = Depends(get_db)):
     return detail
 
 
-@router.post("/{incident_id}/investigate", response_model=dict)
+@router.post(
+    "/{incident_id}/investigate",
+    response_model=dict,
+    dependencies=[Depends(rate_limit("investigate", max_requests=10, window_seconds=60))],
+)
 async def start_investigation(
     incident_id: UUID,
     background_tasks: BackgroundTasks,
@@ -115,6 +158,23 @@ async def start_investigation(
     incident = await db.get(models.Incident, incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
+
+    # Guard against duplicate concurrent investigations on the same incident
+    active_res = await db.execute(
+        select(models.InvestigationRun)
+        .where(
+            models.InvestigationRun.incident_id == incident_id,
+            models.InvestigationRun.status == "RUNNING",
+        )
+        .order_by(models.InvestigationRun.started_at.desc())
+    )
+    for existing_run in active_res.scalars().all():
+        if event_queue.is_run_active(existing_run.id):
+            return {
+                "run_id": str(existing_run.id),
+                "status": existing_run.status,
+                "already_running": True,
+            }
 
     # Create a new investigation run entry
     run = models.InvestigationRun(incident_id=incident_id, status="RUNNING")
