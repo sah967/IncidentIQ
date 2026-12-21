@@ -2,7 +2,7 @@
 
 IncidentIQ is a full-stack AI Site Reliability Engineering (SRE) platform that automates incident triage, hypothesis testing, telemetry correlation, and evidence-cited post-mortem generation—paired with a real-time observability dashboard and a Hybrid RAG Voice & Chat Assistant.
 
-> **Live Demo:** Replace with your Render URL (`https://<your-app>.onrender.com`) after deploying, and add it to your GitHub repo **About → Website**.
+> **Live Demo:** Replace with your Render URL (`https://incidentiq-zzx8.onrender.com/`) after deploying, and add it to your GitHub repo **About → Website**.
 
 ---
 
